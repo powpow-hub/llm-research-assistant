@@ -1,8 +1,15 @@
 """
-MVP пайплайна Deep Research ассистента
-Пока без рефлексии
+MVP пайплайна ассистента
+Запрос ->
+-> декомпозиция на подвопросы (LLM) ->
+-> для каждого подвопроса:поиск (SearXNG) ->
+-> извлечение текста страниц (trafilatura) ->
+-> суммаризация в тезисы (лёгкая модель) ->
+-> оценивает полноту собранного и при пробелах запускает ещё один целевой раунд поиска (до 2 раундов суммарно) ->
+-> финальный синтез отчёта из всех тезисов (более крупная модель)
 """
 
+import time
 import requests
 import trafilatura
 import ollama
@@ -16,6 +23,8 @@ N_RESULTS = 5  # сколько страниц брать
 
 # Разбиваем запрос на несколько подзапросов
 def decompose_query(query: str, n_subqueries: int = 4) -> list[str]:
+    if not query.strip():
+        raise ValueError("decompose_query получила пустую строку")
     prompt = (
         f"Ты помогаешь спланировать исследование по вопросу: \"{query}\"\n\n"
         f"Разбей его на {n_subqueries} конкретных, разноплановых поисковых подзапроса, "
@@ -67,6 +76,7 @@ def fetch_page_text(url: str) -> str | None:
     try:
         resp = requests.get(url, headers=HEADERS, timeout=15)
         resp.raise_for_status()
+        resp.encoding = resp.apparent_encoding
         html = resp.text
     except Exception as e:
         print(f"requests не смог скачать")
@@ -86,6 +96,11 @@ def fetch_page_text(url: str) -> str | None:
     text = trafilatura.extract(html)
     if not text:
         print("Страница скачана, но trafilatura не нашла в ней текст")
+        return None
+
+    mojibake_markers = text.count("Ð") + text.count("Ñ")
+    if mojibake_markers > len(text) * 0.05:
+        print("Похоже на испорченную кодировку, страница пропущена")
         return None
 
     return text
@@ -142,41 +157,104 @@ def write_report(query: str, summaries: list[dict]) -> str:
     )
     return response["message"]["content"]
 
-
-def run(query: str, output_path: str | None = None) -> str:
-    print(f"[1/5] Декомпозиция запроса: {query}")
-    subqueries = decompose_query(query)
-    print(f"Подвопросы: {subqueries}")
-
-    summaries = []
-    results_per_subquery = 3  # меньше источников
-
-    print("[2/5] Поиск и суммаризация по каждому подвопросу")
-    seen_urls = set()
+# Прогоняет поиск и суммаризацию по списку подзапросов, пропуская уже виденные URL
+def search_and_summarize(subqueries: list[str], query: str, seen_urls: set, results_per_subquery: int = 3) -> list[dict]:
+    new_summaries = []
     for sq in subqueries:
         print(f"Подвопрос: {sq}")
+        time.sleep(2)
         results = search_web(sq, n_results=results_per_subquery)
+        if not results:
+            print("0 результатов, повтор через 5 сек")
+            time.sleep(5)
+            results = search_web(sq, n_results=results_per_subquery)
         print(f"Найдено {len(results)} результатов")
         for r in results:
             url = r.get("url")
             if url in seen_urls:
-                print(f"- {url} (уже обработан, пропуск)")
+                print(f"- {url} (пропуск)")
                 continue
             seen_urls.add(url)
             print(f"- {url}")
             text = fetch_page_text(url)
             if not text:
                 continue
-            print(f"текст извлечён ({len(text)} символов), суммаризация")
+            print(f"текст извлечён ({len(text)} символов)")
             summary = summarize_page(text, query, url)
             bullet_count = summary.count("\n-") + (1 if summary.strip().startswith("-") else 0)
-            if bullet_count == 0:
-                print("пропущено: нет ни одного тезиса")
+            is_empty_verdict = "релевантных фактов не найдено" in summary.lower()
+            if bullet_count == 0 or is_empty_verdict:
+                print("пропущено: релевантных фактов не найдено / нет тезисов")
                 continue
             print(f"добавлено в отчёт ({bullet_count} тезисов)")
-            summaries.append({"url": url, "summary": summary, "subquery": sq})
+            new_summaries.append({"url": url, "summary": summary, "subquery": sq})
+    return new_summaries
 
-    # сохраняем промежуточные тезисы отдельно (для проверки, откуда взят каждый факт)
+# Достаточно ли собранных тезисов для полного отчёта
+def reflect_on_coverage(query: str, summaries: list[dict], n_extra: int = 3, min_sources: int = 5) -> list[str]:
+    if not summaries:
+        return []  # нечего оценивать, дополнительный поиск всё равно не поможет без базовых данных
+
+    if len(summaries) < min_sources:
+        print(f"[debug] источников меньше порога ({len(summaries)} < {min_sources}), принудительно продолжаем")
+        topic_keywords = query.rstrip("?").strip()
+        return [f"{topic_keywords} новости", f"{topic_keywords} обзор"]
+
+    collected = "\n".join(f"- ({s['subquery']}): {s['summary'][:200]}" for s in summaries)
+    prompt = (
+        f"Тема исследования: \"{query}\"\n\n"
+        f"Уже собраны следующие тезисы по теме:\n{collected}\n\n"
+        f"Оцени: достаточно ли этой информации, чтобы написать полный и разносторонний отчёт "
+        f"по теме исследования? Если да — ответь ровно одним словом: ДОСТАТОЧНО\n"
+        f"Если есть явные пробелы (важные аспекты темы не затронуты) — перечисли "
+        f"до {n_extra} новых поисковых подзапросов (не вопросов, а коротких поисковых фраз) "
+        f"для восполнения пробелов, каждый на отдельной строке, без пояснений."
+    )
+    response = ollama.chat(
+        model=SUMMARY_MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        options={"temperature": 0.3, "num_ctx": 4096},
+    )
+    result = response["message"]["content"].strip()
+    print(f"[debug] рефлексия: {result[:300]}")
+
+    if "достаточно" in result.lower() and len(result) < 40:
+        return []
+
+    lines = [line.strip("-\t") for line in result.split("\n") if line.strip()]
+    # на случай если модель всё-таки где-то вставила "ДОСТАТОЧНО" построчно
+    lines = [l for l in lines if "достаточно" not in l.lower()]
+    return lines[:n_extra]
+
+
+def run(query: str, output_path: str | None = None) -> str:
+    print(f"[1/6] Декомпозиция запроса: {query}")
+    subqueries = decompose_query(query)
+    print(f"Подвопросы: {subqueries}")
+
+    results_per_subquery = 3  # меньше источников на подвопрос
+    seen_urls = set()
+
+    print("[2/6] Поиск и суммаризация по каждому подвопросу (раунд 1)")
+    summaries = search_and_summarize(subqueries, query, seen_urls, results_per_subquery)
+
+    print("[3/6] Оценка полноты собранной информации")
+    extra_subqueries = reflect_on_coverage(query, summaries)
+    max_rounds = 2  # доп. раунды
+    round_num = 1
+    while extra_subqueries and round_num < max_rounds:
+        round_num += 1
+        print(f"Обнаружены недостатки, доп. подзапросы: {extra_subqueries}")
+        print(f"Раунд {round_num}: поиск и суммаризация дополнительно")
+        extra_summaries = search_and_summarize(extra_subqueries, query, seen_urls, results_per_subquery)
+        summaries.extend(extra_summaries)
+        extra_subqueries = reflect_on_coverage(query, summaries)
+    if not extra_subqueries:
+        print("Информации достаточно")
+    else:
+        print(f"Достигнут лимит раундов ({max_rounds}), продолжаем с тем, что есть")
+
+    # для проверки, откуда взят каждый факт
     debug_path = "last_run_sources.md"
     with open(debug_path, "w", encoding="utf-8") as f:
         f.write(f"# Промежуточные тезисы по запросу: {query}\n\n")
@@ -184,21 +262,24 @@ def run(query: str, output_path: str | None = None) -> str:
             f.write(f"## {s['url']}\n{s['summary']}\n\n")
     print(f"Промежуточные тезисы сохранены: {debug_path}")
 
-    print(f"[3/5] Синтез отчёта из {len(summaries)} релевантных источников")
+    print(f"[4/6] Синтез отчёта из {len(summaries)} релевантных источников")
     if not summaries:
         report = (
             f"# Отчёт по запросу: {query}\n\n"
-            f"Не удалось собрать релевантные материалы из открытых источников."
-            f"Отчёт не сформирован, чтобы не выдавать непроверенную информацию."
+            f"Не удалось собрать релевантные материалы из открытых источников "
+            f"(страницы не скачались или не прошли фильтр релевантности). "
+            f"Отчёт не сформирован, чтобы не выдавать непроверенную информацию.\n\n"
+            f"Рекомендуется повторить запрос позже или проверить доступность "
+            f"источников и логи выполнения."
         )
         with open("report_error.md" if output_path is None else output_path, "w", encoding="utf-8") as f:
             f.write(report)
-        print("Релевантных источников не найдено — отчёт не сгенерирован")
+        print("Релевантных источников не найдено")
         return report
 
     report = write_report(query, summaries)
 
-    print("[4/5] Отчёт сгенерирован")
+    print("[5/6] Отчёт сгенерирован")
     if output_path is None:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         output_path = f"report_{timestamp}.md"
@@ -206,7 +287,7 @@ def run(query: str, output_path: str | None = None) -> str:
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(report)
 
-    print(f"[5/5] Отчёт сохранён: {output_path}")
+    print(f"[6/6] Отчёт сохранён: {output_path}")
     return output_path
 
 
