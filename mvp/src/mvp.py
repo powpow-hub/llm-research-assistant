@@ -6,7 +6,8 @@ MVP пайплайна ассистента
 -> извлечение текста страниц (trafilatura) ->
 -> суммаризация в тезисы (лёгкая модель) ->
 -> оценивает полноту собранного и при пробелах запускает ещё один целевой раунд поиска (до 2 раундов суммарно) ->
--> финальный синтез отчёта из всех тезисов (более крупная модель)
+-> финальный синтез отчёта из всех тезисов (более крупная модель) ->
+-> сохранение в markdown
 """
 
 import time
@@ -14,6 +15,8 @@ import requests
 import trafilatura
 import ollama
 from datetime import datetime
+
+from export import markdown_to_pdf
 
 SEARXNG_URL = "http://localhost:8888/search"
 SUMMARY_MODEL = "qwen2.5:3b-instruct"   # быстрая модель
@@ -130,6 +133,19 @@ def summarize_page(text: str, query: str, url: str) -> str:
     result = response["message"]["content"]
     print(f"[debug] ответ модели: {result[:300]}")
     return result
+
+# Убираем обертку ```markdown ... ```
+def strip_code_fence(text: str) -> str:
+    text = text.strip()
+    if text.startswith("```"):
+        # убираем первую строку целиком
+        lines = text.split("\n")
+        lines = lines[1:]
+        # и завершающие ```
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
 
 # Финальный синтез
 def write_report(query: str, summaries: list[dict]) -> str:
@@ -278,6 +294,7 @@ def run(query: str, output_path: str | None = None) -> str:
         return report
 
     report = write_report(query, summaries)
+    report = strip_code_fence(report)
 
     print("[5/6] Отчёт сгенерирован")
     if output_path is None:
@@ -286,6 +303,14 @@ def run(query: str, output_path: str | None = None) -> str:
 
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(report)
+
+    base_path = output_path.rsplit(".", 1)[0]
+    pdf_path = f"{base_path}.pdf"
+    try:
+        markdown_to_pdf(report, pdf_path)
+        print(f"Также сохранено: {pdf_path}")
+    except Exception as e:
+        print(f"Не удалось создать pdf-файл: {e}")
 
     print(f"[6/6] Отчёт сохранён: {output_path}")
     return output_path
